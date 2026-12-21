@@ -1,16 +1,13 @@
 #!/system/bin/sh
 . /system/bin/rom_mount.sh
 
-TEE_SERVICES="tee-gatekeeper-aidl tee-gatekeeper tee-keymint tee-tzts tee-tzdaemon tee-servicemanager"
-VENDOR_BINS="/vendor/bin/tzdaemon /vendor/bin/tzts_daemon /vendor/bin/hw/android.hardware.security.keymint-service"
+TEE_SERVICES="tee-gatekeeper tee-keymint tee-tzts tee-tzdaemon tee-servicemanager"
 
 gatekeeper_kind() {
-    if [ -e /vendor/bin/hw/android.hardware.gatekeeper-service.teegris ]; then
-        echo aidl
-    elif [ -e /vendor/bin/hw/android.hardware.gatekeeper@1.0-service ] ||
-         [ -e /vendor/bin/hw/android.hardware.gatekeeper@1.0-service.samsung ]; then
-        echo hidl
-    fi
+    case "$(gatekeeper_bin)" in
+        *@1.0*) echo hidl ;;
+        ?*) echo aidl ;;
+    esac
 }
 
 # libbinder waits forever for a context manager that is not there
@@ -35,6 +32,28 @@ wait_service() {
         sleep 0.2
     done
     return 1
+}
+
+# starts the daemon $1 and waits up to $3 tenths of a second for its readiness property $2. The property
+# outlives the daemon, so a Ready left from the last run would pass before the new one is up
+start_daemon() {
+    setprop "$2" ""
+    setprop ctl.restart "$1"
+    wait_prop "$2" Ready "$3"
+    rc=$?
+    echo "$1: $(getprop "$2")"
+    return "${rc}"
+}
+
+# starts the binder service $1 and waits up to $3 fifths of a second for its interface $2
+start_hal() {
+    setprop ctl.restart "$1"
+    if wait_service "$2" "$1" "$3"; then
+        echo "$1: registered"
+    else
+        echo "$1: MISSING"
+        return 1
+    fi
 }
 
 # libvintf 4.0 rejects the vendor manifest whole over its version 8.0 and the radio HALs' <version>202404</version>.
@@ -112,11 +131,17 @@ while [ "${n}" -lt 300 ]; do
 done
 
 vendor_mount
+if ! vendor_supported; then
+    echo "vendor is not supported, skipping decryption"
+    umount /vendor 2>/dev/null
+    return 1
+fi
 missing=""
-for b in ${VENDOR_BINS}; do
-    [ -e "${b}" ] || [ -e "${b}.samsung" ] || missing="${missing} ${b}"
+for b in /vendor/bin/tzdaemon /vendor/bin/tzts_daemon; do
+    [ -e "${b}" ] || missing="${missing} ${b}"
 done
-[ -n "$(gatekeeper_kind)" ] || missing="${missing} gatekeeper"
+[ -n "$(keymint_bin)" ] || missing="${missing} keymint"
+[ -n "$(gatekeeper_bin)" ] || missing="${missing} gatekeeper"
 if [ -n "${missing}" ]; then
     echo "vendor is missing:${missing}"
     echo "skipping decryption"
@@ -158,26 +183,28 @@ if [ -L /odm/etc ]; then
     mkdir -p /odm/etc/vintf
 fi
 
-prop_from() { grep -m1 "^$2=" "$1" 2>/dev/null | cut -d= -f2-; }
-RP=/system/bin/resetprop
 SYS_BP="${ROM}/system/build.prop"
 VEN_BP=/vendor/build.prop
 
+# copies the first of the keys $3... that the build.prop $2 has into the property $1
+prop_copy() {
+    prop="$1" file="$2"
+    shift 2
+    for key in "$@"; do
+        v=$(grep -m1 "^${key}=" "${file}" 2>/dev/null | cut -d= -f2-)
+        [ -n "${v}" ] && /system/bin/resetprop "${prop}" "${v}" 2>/dev/null && return 0
+    done
+}
+
 # KeyMint refuses a key created under a newer OS than the one the recovery reports, and the
 # TA takes its slow eng path unless the fingerprint parses as a user build
-for pair in "ro.build.version.release:ro.build.version.release" \
-            "ro.build.type:ro.system.build.type" \
-            "ro.build.tags:ro.system.build.tags" \
-            "ro.build.version.security_patch:ro.build.version.security_patch"; do
-    v=$(prop_from "${SYS_BP}" "${pair##*:}")
-    [ -n "${v}" ] && "${RP}" "${pair%%:*}" "${v}" 2>/dev/null
-done
+prop_copy ro.build.version.release "${SYS_BP}" ro.build.version.release
+prop_copy ro.build.version.security_patch "${SYS_BP}" ro.build.version.security_patch
+prop_copy ro.build.type "${SYS_BP}" ro.system.build.type
+prop_copy ro.build.tags "${SYS_BP}" ro.system.build.tags
 # incremental zips assert ro.build.fingerprint, which differs from the system one on a spoofed rom
-v=$(prop_from "${SYS_BP}" ro.build.fingerprint)
-[ -n "${v}" ] || v=$(prop_from "${SYS_BP}" ro.system.build.fingerprint)
-[ -n "${v}" ] && "${RP}" ro.build.fingerprint "${v}" 2>/dev/null
-v=$(prop_from "${VEN_BP}" ro.vendor.build.security_patch)
-[ -n "${v}" ] && "${RP}" ro.vendor.build.security_patch "${v}" 2>/dev/null
+prop_copy ro.build.fingerprint "${SYS_BP}" ro.build.fingerprint ro.system.build.fingerprint
+prop_copy ro.vendor.build.security_patch "${VEN_BP}" ro.vendor.build.security_patch
 
 echo "props: release=$(getprop ro.build.version.release) type=$(getprop ro.build.type)"
 
@@ -194,40 +221,27 @@ setprop servicemanager.ready true
 echo "servicemanager: $(getprop init.svc.tee-servicemanager)"
 [ "$(getprop init.svc.tee-servicemanager)" = running ] || return 1
 
-# both readiness properties outlive their daemons, and a Ready left from the last run would pass before the new one is up
-setprop vendor.tzdaemon ""
-setprop ctl.restart tee-tzdaemon
-wait_prop vendor.tzdaemon Ready 150
-echo "tzdaemon: $(getprop vendor.tzdaemon)"
-[ "$(getprop vendor.tzdaemon)" = Ready ] || return 1
+start_daemon tee-tzdaemon vendor.tzdaemon 150 || return 1
+start_daemon tee-tzts vendor.tzts_daemon 100 || return 1
+start_hal tee-keymint android.hardware.security.keymint.IKeyMintDevice/default 100 || return 1
 
-setprop vendor.tzts_daemon ""
-setprop ctl.restart tee-tzts
-wait_prop vendor.tzts_daemon Ready 100
-echo "tzts_daemon: $(getprop vendor.tzts_daemon)"
-[ "$(getprop vendor.tzts_daemon)" = Ready ] || return 1
-
-setprop ctl.restart tee-keymint
-wait_service android.hardware.security.keymint.IKeyMintDevice/default tee-keymint 100
-echo "keymint: $(registered android.hardware.security.keymint.IKeyMintDevice/default && echo registered || echo MISSING)"
-registered android.hardware.security.keymint.IKeyMintDevice/default || return 1
-
-if [ "${need_gk}" = gatekeeper ]; then
-    if [ "$(gatekeeper_kind)" = aidl ]; then
-        setprop ctl.restart tee-gatekeeper-aidl
-        wait_service android.hardware.gatekeeper.IGatekeeper/default tee-gatekeeper-aidl 50
-        echo "gatekeeper-aidl: $(registered android.hardware.gatekeeper.IGatekeeper/default && echo registered || echo MISSING)"
-        registered android.hardware.gatekeeper.IGatekeeper/default || return 1
-    else
-        setprop ctl.restart hwservicemanager
-        wait_prop init.svc.hwservicemanager running 50
-        setprop ctl.restart tee-gatekeeper
-        wait_prop init.svc.tee-gatekeeper running 50
-        sleep 0.5
-        echo "gatekeeper: $(getprop init.svc.tee-gatekeeper)"
-    fi
+[ "${need_gk}" = gatekeeper ] || return 0
+if [ "$(gatekeeper_kind)" = aidl ]; then
+    start_hal tee-gatekeeper android.hardware.gatekeeper.IGatekeeper/default 50 || return 1
+else
+    setprop ctl.restart hwservicemanager
+    wait_prop init.svc.hwservicemanager running 50
+    setprop ctl.restart tee-gatekeeper
+    wait_prop init.svc.tee-gatekeeper running 50
+    sleep 0.5
+    echo "gatekeeper: $(getprop init.svc.tee-gatekeeper)"
 fi
+return 0
+}
 
+stack_log() {
+    echo "----- log -----"
+    logcat -d 2>/dev/null | grep -iE 'keymint|gatekeeper|langsdorff_decrypt|teegris|tzdaemon|servicemanager|vintf' | tail -60
 }
 
 # every one of these holds /vendor or /rom open and the recovery cannot flash a zip

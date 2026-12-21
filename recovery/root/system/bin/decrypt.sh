@@ -61,8 +61,7 @@ else
 fi
 
 # the recovery waits in Decrypt_Data for this script to exit and mounts /data itself
-echo "----- log -----"
-logcat -d 2>/dev/null | grep -iE 'keymint|langsdorff_decrypt|teegris|tzdaemon|servicemanager|vintf' | tail -60
+stack_log
 
 stack_down
 echo "===== decrypt done ====="

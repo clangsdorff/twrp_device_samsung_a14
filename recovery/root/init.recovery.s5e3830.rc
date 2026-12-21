@@ -58,7 +58,7 @@ service tee-servicemanager /system/bin/hal_run.sh /rom/system/bin/servicemanager
     oneshot
     disabled
 
-service tee-keymint /system/bin/hal_run.sh /vendor/bin/hw/android.hardware.security.keymint-service
+service tee-keymint /system/bin/hal_run.sh keymint
     class main
     user root
     group root system drmrpc
@@ -66,15 +66,7 @@ service tee-keymint /system/bin/hal_run.sh /vendor/bin/hw/android.hardware.secur
     oneshot
     disabled
 
-service tee-gatekeeper /system/bin/hal_run.sh /vendor/bin/hw/android.hardware.gatekeeper@1.0-service
-    class main
-    user root
-    group root system
-    seclabel u:r:recovery:s0
-    oneshot
-    disabled
-
-service tee-gatekeeper-aidl /system/bin/hal_run.sh /vendor/bin/hw/android.hardware.gatekeeper-service.teegris
+service tee-gatekeeper /system/bin/hal_run.sh gatekeeper
     class main
     user root
     group root system
