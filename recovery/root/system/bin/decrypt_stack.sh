@@ -166,13 +166,16 @@ VEN_BP=/vendor/build.prop
 # KeyMint refuses a key created under a newer OS than the one the recovery reports, and the
 # TA takes its slow eng path unless the fingerprint parses as a user build
 for pair in "ro.build.version.release:ro.build.version.release" \
-            "ro.build.fingerprint:ro.system.build.fingerprint" \
             "ro.build.type:ro.system.build.type" \
             "ro.build.tags:ro.system.build.tags" \
             "ro.build.version.security_patch:ro.build.version.security_patch"; do
     v=$(prop_from "${SYS_BP}" "${pair##*:}")
     [ -n "${v}" ] && "${RP}" "${pair%%:*}" "${v}" 2>/dev/null
 done
+# incremental zips assert ro.build.fingerprint, which differs from the system one on a spoofed rom
+v=$(prop_from "${SYS_BP}" ro.build.fingerprint)
+[ -n "${v}" ] || v=$(prop_from "${SYS_BP}" ro.system.build.fingerprint)
+[ -n "${v}" ] && "${RP}" ro.build.fingerprint "${v}" 2>/dev/null
 v=$(prop_from "${VEN_BP}" ro.vendor.build.security_patch)
 [ -n "${v}" ] && "${RP}" ro.vendor.build.security_patch "${v}" 2>/dev/null
 
