@@ -187,9 +187,9 @@ bool swGcmDecrypt(const std::vector<uint8_t>& key32, const std::vector<uint8_t>&
     return ok;
 }
 
-// SP800-108 counter mode, HmacSHA256, one 32B block, as SyntheticPassword.deriveSubkey uses it
-std::vector<uint8_t> sp800Derive(const std::vector<uint8_t>& key, const std::string& label,
-                                 const std::string& context) {
+// SP800-108 counter mode, first 32B of one block, as SyntheticPassword.deriveSubkey uses it
+std::vector<uint8_t> sp800Derive(const EVP_MD* md, const std::vector<uint8_t>& key,
+                                 const std::string& label, const std::string& context) {
     std::vector<uint8_t> fixed;
     auto be32 = [&](uint32_t v) {
         for (int s = 24; s >= 0; s -= 8) fixed.push_back((v >> s) & 0xff);
@@ -200,11 +200,18 @@ std::vector<uint8_t> sp800Derive(const std::vector<uint8_t>& key, const std::str
     fixed.insert(fixed.end(), context.begin(), context.end());
     be32(static_cast<uint32_t>(context.size()) * 8);
     be32(256);
-    uint8_t mac[32];
+    uint8_t mac[EVP_MAX_MD_SIZE];
     unsigned int maclen = sizeof(mac);
-    HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()), fixed.data(), fixed.size(), mac,
-         &maclen);
-    return std::vector<uint8_t>(mac, mac + maclen);
+    HMAC(md, key.data(), static_cast<int>(key.size()), fixed.data(), fixed.size(), mac, &maclen);
+    return std::vector<uint8_t>(mac, mac + 32);
+}
+
+// the spblob version also selects the KDF; Android 17 QPR2 creates v4
+std::vector<uint8_t> deriveFbeSecret(uint8_t version, const std::vector<uint8_t>& sp) {
+    const std::string label = "fbe-key";
+    if (version == 2) return personalizedHash(label, sp);
+    return sp800Derive(version == 3 ? EVP_sha256() : EVP_sha512(), sp, label,
+                       "android-synthetic-password-personalization-context");
 }
 
 class KeyMint {
@@ -464,14 +471,56 @@ int cmdDe(KeyMint& km) {
     return OK;
 }
 
+// Opens a private copy, so that sqlite can replay a -wal or a hot journal without ever writing
+// to the firmware's own files.
+class DbCopy {
+  public:
+    explicit DbCopy(const std::string& src) {
+        remove();
+        for (const char* suffix : {"", "-wal", "-journal"}) {
+            std::vector<uint8_t> d;
+            if (readFile(src + suffix, &d) && !writeFile(kPath + suffix, d)) return;
+        }
+        if (sqlite3_open_v2(kPath.c_str(), &db_, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+            LINE("  open %s: %s", src.c_str(), db_ ? sqlite3_errmsg(db_) : "no memory");
+            sqlite3_close(db_);
+            db_ = nullptr;
+        }
+    }
+    ~DbCopy() {
+        sqlite3_close(db_);
+        remove();
+    }
+    DbCopy(const DbCopy&) = delete;
+    DbCopy& operator=(const DbCopy&) = delete;
+    sqlite3* get() const { return db_; }
+
+  private:
+    static bool writeFile(const std::string& path, const std::vector<uint8_t>& d) {
+        int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) return false;
+        size_t off = 0;
+        while (off < d.size()) {
+            ssize_t n = write(fd, d.data() + off, d.size() - off);
+            if (n <= 0) break;
+            off += static_cast<size_t>(n);
+        }
+        close(fd);
+        return off == d.size();
+    }
+    void remove() {
+        for (const char* suffix : {"", "-wal", "-journal", "-shm"}) unlink((kPath + suffix).c_str());
+    }
+
+    const std::string kPath = "/tmp/.decrypt.db";
+    sqlite3* db_ = nullptr;
+};
+
 // sp-handle is a signed int64 decimal; the spblob filenames use its unsigned hex form.
 bool getProtectorHandle(std::string* handleHex) {
-    sqlite3* db = nullptr;
-    if (sqlite3_open_v2("file:" DATA_ROOT "/system/locksettings.db?mode=ro&immutable=1", &db,
-                        SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr) != SQLITE_OK) {
-        if (db) sqlite3_close(db);
-        return false;
-    }
+    DbCopy copy(DATA_ROOT "/system/locksettings.db");
+    sqlite3* db = copy.get();
+    if (db == nullptr) return false;
     sqlite3_stmt* stmt = nullptr;
     bool ok = false;
     if (sqlite3_prepare_v2(db, "SELECT value FROM locksettings WHERE name='sp-handle' AND user=0",
@@ -487,20 +536,17 @@ bool getProtectorHandle(std::string* handleHex) {
         }
     }
     sqlite3_finalize(stmt);
-    sqlite3_close(db);
     return ok;
 }
 
 bool getProtectorKeyBlob(const std::string& handleHex, std::vector<uint8_t>* blob) {
-    sqlite3* db = nullptr;
-    if (sqlite3_open_v2("file:" DATA_ROOT "/misc/keystore/persistent.sqlite?mode=ro&immutable=1", &db,
-                        SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr) != SQLITE_OK) {
-        if (db) sqlite3_close(db);
-        return false;
-    }
+    DbCopy copy(DATA_ROOT "/misc/keystore/persistent.sqlite");
+    sqlite3* db = copy.get();
+    if (db == nullptr) return false;
+    // an upgraded key keeps its superseded blobs until keystore2 collects them, the newest is current
     const char* sql =
             "SELECT b.blob FROM blobentry b JOIN keyentry k ON b.keyentryid=k.id "
-            "WHERE k.alias=? AND b.subcomponent_type=0";
+            "WHERE k.alias=? AND b.subcomponent_type=0 ORDER BY b.id DESC LIMIT 1";
     // the alias is formatted with %x, so a leading zero nibble is not padded
     std::string trimmed = handleHex;
     trimmed.erase(0, std::min(trimmed.find_first_not_of('0'), trimmed.size() - 1));
@@ -521,7 +567,6 @@ bool getProtectorKeyBlob(const std::string& handleHex, std::vector<uint8_t>* blo
         sqlite3_finalize(stmt);
         if (ok) break;
     }
-    sqlite3_close(db);
     return ok;
 }
 
@@ -629,7 +674,8 @@ static int gatekeeperVerifyAidl(const std::vector<uint8_t>& gkHandle,
         return 0;
     }
     if (!AStatus_isOk(status.get())) {
-        LINE("  gatekeeper aidl status error: %s", AStatus_getMessage(status.get()));
+        LINE("  gatekeeper rejected the credential (aidl ex=%d serviceSpecific=%d)",
+             AStatus_getExceptionCode(status.get()), AStatus_getServiceSpecificError(status.get()));
         return 0;
     }
 
@@ -754,6 +800,10 @@ int cmdCe(KeyMint& km, const std::string& credential) {
         return FAIL;
     }
     LINE("spblob v%d type %d", spblob[0], spblob[1]);
+    if (spblob[0] < 2 || spblob[0] > 4) {
+        LINE("spblob version not supported");
+        return FAIL;
+    }
 
     std::vector<uint8_t> protectorSecret = stretched;
     std::vector<uint8_t> sdh = personalizedHash("secdiscardable-transform", secdis);
@@ -770,8 +820,7 @@ int cmdCe(KeyMint& km, const std::string& credential) {
         return BAD_CREDENTIAL;
     }
 
-    std::vector<uint8_t> secret =
-            sp800Derive(sp, "fbe-key", "android-synthetic-password-personalization-context");
+    std::vector<uint8_t> secret = deriveFbeSecret(spblob[0], sp);
     std::vector<uint8_t> ceKey;
     e = retrieveKey(km, kUser0CeKeyDir, secret, &ceKey);
     std::fill(secret.begin(), secret.end(), 0);
