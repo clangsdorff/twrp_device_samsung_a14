@@ -1,7 +1,7 @@
 # TWRP device tree for Samsung Galaxy A14 (SM-A145F)
 
 TWRP 3.7.1 (`twrp-12.1`) device tree for the Galaxy A14 4G, built with
-[langsdorffkernel](https://github.com/clangsdorff/langsdorffkernel).
+[langsdorffkernel](https://github.com/s5e3830-dev/langsdorffkernel).
 
 | | |
 |---|---|
@@ -91,7 +91,7 @@ Optional secret:
 ```bash
 repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b twrp-12.1
 repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune --force-sync
-git clone https://github.com/clangsdorff/twrp_device_samsung_a14 device/samsung/a14
+git clone https://github.com/s5e3830-dev/twrp_device_samsung_a14 device/samsung/a14
 
 # boot.img and vendor_boot.img from langsdorff@<ver>pn_a14.tar (lz4 -d first)
 python3 device/samsung/a14/scripts/prepare_kernel.py \
